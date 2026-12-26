@@ -213,14 +213,19 @@ byte into `command`, data bytes into `note` and `velocity`:
 
 Notes:
 - Channel `9` (zero-based) is the **percussion** channel (drum kit), per GM.
-- **Running status / SysEx / realtime bytes:** `parse_midi` expects a complete
-  channel-voice message. If your transport delivers a raw byte stream (e.g. a
-  serial MIDI cable), reconstruct full messages — re-applying the last status
-  byte for running status — before calling it. Forward only channel-voice
-  messages; ignore/strip SysEx and realtime bytes (or handle them yourself).
+- Use `midi_write_byte(byte)` for a raw stream, including running status and SysEx.
+  Real-time bytes do not interrupt a message. Call `midi_reset()` on MPU reset.
 - Data bytes are masked to 7 bits internally, so stray high bits are harmless.
 
 ---
+
+### MT-32 compatibility
+
+Define `MIDI_SYNTH_MT32` to enable this option. All three engines start in GM mode. The prefix `F0 41 xx 16 12` activates the 128-entry preset map and changes the default pitch-bend range from 2 to 12 semitones. The map applies to subsequent program changes. Custom timbre synthesis is outside the scope of this mode.
+
+The [Roland DT1 system addresses](https://www.dosdays.co.uk/topics/images/dusko_mt32/Roland%20MT-32%20Midi%20Implementation.pdf#page=8) `10 00 0D` through `10 00 15` assign receive channels to parts 1–8 and rhythm. Values `00`–`0F` select channels 1–16. Value `10` disables a part. Several parts can use one channel. The parser checks the Roland checksum before it changes an assignment.
+
+All channels remain available until the first valid assignment. A partial assignment starts with parts 1–8 on channels 2–9 and rhythm on channel 10. For example, `F0 41 10 16 12 10 00 0D 00 63 F7` moves part 1 to channel 1. GS, GM On, GM2 On and `midi_reset()` restore GM routing.
 
 ## 7. Audio output
 
@@ -313,7 +318,9 @@ yield.
 | `WT_RAMFUNC(fn)` | identity | Hook to place the hot functions in fast memory on MCUs. |
 | `WT_RUNTIME_LUTS` | unset | Build the math tables at startup instead of using the baked ones (needs libm; for validation only). |
 | `MIDI_SYNTH_MULAW` | unset | Store/decode the bank's PCM as 8-bit G.711 µ-law instead of int16 (emits/expects a **v5** bank; ~half the PCM bytes at ~38 dB SNR). The packer and the engine **must** be built with the same setting — `gm_bank_view()` rejects a version mismatch. |
-| `MIDI_SYNTH_SINE` | unset | Select the bank-free `sine/` generator engine (sine table + LFSR noise) instead of the wavetable engine. Takes precedence over `MIDI_SYNTH_MULAW` (no bank, no cache). The glue `examples/rp2040/general-midi.c.inl` switches on this for you. |
+| `MIDI_SYNTH_SINE` | unset | Select the bank-free generator with six waveforms and synthesized drums. Takes precedence over `MIDI_SYNTH_MULAW`. |
+| `MIDI_SYNTH_MT32` | unset | Enable MT-32 program mapping, bend range changes and DT1 part assignments. |
+| `MIDI_SYNTH_M0` | unset | Use the Cortex-M0+ melodic kernel for `midi_render16` on the sine engine. Link `sine/midi_kernel_m0.S`. |
 
 ---
 

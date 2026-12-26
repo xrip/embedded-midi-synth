@@ -1,46 +1,60 @@
-#pragma GCC optimize("Ofast")
+/* Copyright 2026 (c) Ilya Maslennikov aka xrip (https://xrip.ru) */
 #pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 #include "general-midi.h"
-#include <string.h>   // memset (voice/channel reset); self-contained for embedding
-
-// #define DEBUG_MIDI
-
-#if defined(DEBUG_MIDI)
-#define debug_log(...) printf(__VA_ARGS__)
-#else
-#define debug_log(...)
-#endif
+#include "midi_waves.h"
 
 #define MAX_MIDI_VOICES 32
 #define MIDI_CHANNELS 16
+#define MIDI_BLOCK_SAMPLES 16
+#define DRUM_BODY_GAIN 96u
+#define DRUM_PUNCH_GAIN 64u
+#define DRUM_INC_SNARE SINE_STEP24(32212255u)
+#define DRUM_INC_RIDE SINE_STEP24(89478485u)
+#define DRUM_INC_COWBELL SINE_STEP24(143165577u)
 
-typedef struct midi_voice_s {
-    uint8_t channel;
-    uint8_t note;
-    uint8_t velocity;
-    uint8_t velocity_base;
-    uint8_t decay_shift;
-    uint8_t sustain_level;
-    uint8_t attack_target;   // >0 = attack phase, target velocity
-    uint8_t drum_type;       // cached GM percussion synthesis type (channel 9 only)
+enum { SINE_RELEASED, SINE_KEY_DOWN, SINE_PEDAL_HELD };
+
+typedef struct {
+    uint8_t  channel;
+    uint8_t  note;
+    uint8_t  velocity;
+    uint8_t  velocity_base;
+    uint8_t  decay_shift;
+    uint8_t  sustain_level;
+    uint8_t  attack_target;
+    uint8_t  timbre;     /* wave_id (0..5) for melodic, drum_type for channel 9 */
     uint16_t pan_l_q8;
     uint16_t pan_r_q8;
-
-    int32_t frequency_m100;
-    uint32_t phase;          // melodic oscillator phase accumulator (wraps over one period)
-    uint32_t phase_inc;      // phase advance per sample, derived from frequency_m100
-    uint32_t drum_env;       // percussion body amplitude envelope (Q16), channel 9 only
-    uint32_t drum_punch;     // fast attack-transient envelope (Q16) layered on top for punch
-    int32_t  gain_q8;        // melodic audio-rate gain (Q8), tracks `velocity` smoothly
-    int32_t  gain_inc;       // per-sample gain ramp toward the control-rate target
-    uint16_t sample_position;
+    uint16_t sample_pos;
+    uint8_t  held;
+    uint8_t  program;   /* Preserve the envelope across program changes. */
+    uint32_t phase;
+    uint32_t phase_inc;
+    union {
+        struct {
+            int32_t gain_q8;
+            int32_t gain_inc;
+        } mel;
+        struct {
+            uint32_t env;
+            uint32_t punch;
+        } drum;
+    } u;
 } midi_voice_t;
 
-typedef struct midi_channel_s {
-    uint8_t program;
-    uint8_t volume;
-    uint8_t pan;
-    int32_t pitch;
+typedef struct {
+    uint16_t bend;
+    uint16_t pitch_q14;
+    uint8_t  program;
+    uint8_t  volume;
+    uint8_t  expression;
+    uint8_t  pan;
+    uint8_t  bend_range; /* semitones (GM default 2, set via RPN 0,0) */
+    uint8_t  rpn_flags;  /* bit 0: RPN MSB==0, bit 1: RPN LSB==0 */
 } midi_channel_t;
 
 typedef struct __attribute__((packed)) {
@@ -49,63 +63,38 @@ typedef struct __attribute__((packed)) {
     uint8_t velocity;
     uint8_t other;
 } midi_command_t;
+#include "../midi_input.h"
 
-static midi_voice_t midi_voices[MAX_MIDI_VOICES] = {0};
+static midi_voice_t midi_voices[MAX_MIDI_VOICES];
+#define SINE_CHANNEL_INIT {8192, 16384, 0, 100, 127, 64, 2, 0}
 static midi_channel_t midi_channels[MIDI_CHANNELS] = {
-    {0, 100, 64, 0}, {0, 100, 64, 0}, {0, 100, 64, 0}, {0, 100, 64, 0},
-    {0, 100, 64, 0}, {0, 100, 64, 0}, {0, 100, 64, 0}, {0, 100, 64, 0},
-    {0, 100, 64, 0}, {0, 100, 64, 0}, {0, 100, 64, 0}, {0, 100, 64, 0},
-    {0, 100, 64, 0}, {0, 100, 64, 0}, {0, 100, 64, 0}, {0, 100, 64, 0},
+    SINE_CHANNEL_INIT, SINE_CHANNEL_INIT, SINE_CHANNEL_INIT, SINE_CHANNEL_INIT,
+    SINE_CHANNEL_INIT, SINE_CHANNEL_INIT, SINE_CHANNEL_INIT, SINE_CHANNEL_INIT,
+    SINE_CHANNEL_INIT, SINE_CHANNEL_INIT, SINE_CHANNEL_INIT, SINE_CHANNEL_INIT,
+    SINE_CHANNEL_INIT, SINE_CHANNEL_INIT, SINE_CHANNEL_INIT, SINE_CHANNEL_INIT
 };
+static uint32_t active_voice_bitmask;
+static uint16_t channels_sustain_bitmask;
+static uint32_t noise_seed = 0x7EC80000u;
+static int16_t metal_d1, metal_d2;
 
-// Bitmask for active voices
-static uint32_t active_voice_bitmask = 0;
-// Bitmask for sustained channels
-static uint32_t channels_sustain_bitmask = 0;
+#define IS_ACTIVE_VOICE(i) (active_voice_bitmask & (1u << (i)))
 
-// Best seeds for different percussion characteristics
-static uint32_t noise_seed = 0x7EC80000; // Best overall for drums
-
-// Alternative excellent seeds:
-// 0x7EC80000 - Optimal: Maximum length sequence, good spectral distribution
-// 0xDEADBEEF - Classic: Good randomness, widely used
-// 0x8B8B8B8B - Balanced: Equal bit distribution
-// 0xAAAA5555 - Alternating: Good for metallic sounds
-// 0x13579BDF - Fibonacci-like: Natural sounding randomness
-
-#define SET_ACTIVE_VOICE(idx) (active_voice_bitmask |= (1U << (idx)))
-#define CLEAR_ACTIVE_VOICE(idx) (active_voice_bitmask &= ~(1U << (idx)))
-#define IS_ACTIVE_VOICE(idx) ((active_voice_bitmask & (1U << (idx))) != 0)
-
-#define SET_CHANNEL_SUSTAIN(idx) (channels_sustain_bitmask |= (1U << (idx)))
-#define CLEAR_CHANNEL_SUSTAIN(idx) (channels_sustain_bitmask &= ~(1U << (idx)))
-#define IS_CHANNEL_SUSTAIN(idx) ((channels_sustain_bitmask & (1U << (idx))) != 0)
-
-#define DRUM_BODY_GAIN 96u
-#define DRUM_PUNCH_GAIN 64u
+static inline void midi_reset(void) {
+    midi_input_reset();
+    active_voice_bitmask = channels_sustain_bitmask = 0;
+    noise_seed = 0x7EC80000u;
+    metal_d1 = metal_d2 = 0;
+    for (unsigned ch = 0; ch < MIDI_CHANNELS; ++ch) {
+        midi_channels[ch] = (midi_channel_t)SINE_CHANNEL_INIT;
+    }
+}
+#undef SINE_CHANNEL_INIT
 
 #ifndef __fast_mul
 #define __fast_mul(a, b) ((a) * (b))
 #endif
 
-// === Target acceleration =====================================================
-// Tuned for the two targets this synth ships on. Every win below is bit-identical
-// to the plain-C fallback for the engine's value ranges, so host output is
-// unchanged (the products never overflow int32, so truncating and high-word
-// multiplies agree).
-//
-//   Cortex-M0+ (RP2040, ARMv6-M): __fast_mul maps to the single-cycle MULS;
-//   every non-power-of-two multiply in the hot path routes through it. There is
-//   no SMULWB/SSAT here (ARMv6-M has neither), so the gain multiply and stereo
-//   clamp use the plain-C fallbacks. The data-dependent ternaries (sine lookup,
-//   clamp) stay as-is: measured against branchless folds they are as fast or
-//   faster on M0+ — the ~1-cycle taken-branch penalty is cheaper than the extra
-//   arithmetic a fold needs.
-//
-//   Cortex-M33 (RP2350 ARM core, ARMv8-M + DSP): the Q16 "multiply then >>16"
-//   gain site uses SMULWB (32x16->32 high word, 1 cyc) instead of MULS+ASR (2),
-//   and the stereo clamp uses SSAT (1 cyc) instead of two compares+branches.
-//   Auto-detected from __ARM_FEATURE_DSP; force with -DMIDI_SYNTH_HAVE_SMULWB=1/0.
 #if !defined(MIDI_SYNTH_HAVE_SMULWB)
   #if defined(__ARM_FEATURE_DSP)            /* Cortex-M4 / M7 / M33 (+DSP) */
     #define MIDI_SYNTH_HAVE_SMULWB 1
@@ -114,13 +103,7 @@ static uint32_t noise_seed = 0x7EC80000; // Best overall for drums
   #endif
 #endif
 #if MIDI_SYNTH_HAVE_SMULWB
-  // SMULWB: (Rn * signext(Rm[15:0])) >> 16 in one cycle — the canonical op for a
-  // Q16 "multiply then arithmetic >>16". GCC 15 exposes neither a builtin nor an
-  // arm_acle intrinsic for it (only the accumulate form __builtin_arm_smlawb),
-  // so emit the instruction directly. Bit-identical to (a*b)>>16 whenever b fits
-  // int16 — true here, sine_val is ±32512. SSAT (1-cycle signed-saturate to N
-  // bits) does have a builtin. Both are legal only on DSP targets, which is
-  // exactly what MIDI_SYNTH_HAVE_SMULWB gates, so M0+/host take the fallback.
+
   static INLINE int32_t midi_smulwb(int32_t a, int32_t b) {
       int32_t r;
       __asm__("smulwb %0, %1, %2" : "=r"(r) : "r"(a), "r"(b));
@@ -134,13 +117,6 @@ static uint32_t noise_seed = 0x7EC80000; // Best overall for drums
                                 __builtin_expect((x) < -32768, 0) ? -32768 : (x))
 #endif
 
-// Count Trailing Zeros of the (nonzero) active-voice bitmask. The voice loop
-// calls this once per active voice per sample, so the cost matters. On ARMv6-M
-// (Cortex-M0/M0+) __builtin_ctz has no CLZ to lean on and becomes a __ctzsi2
-// libcall (~15-25 cyc + call overhead); a de Bruijn fold is ~7 cyc inline.
-// Everywhere else (M3/M4/M7/M33 have CLZ; host has BSF) the builtin is already
-// 1-2 instructions, so use it. Input MUST be nonzero — the loop returns early
-// when the bitmask is 0, so the contract holds.
 #if defined(__ARM_ARCH_6M__)
 static const uint8_t midi_debruijn_ctz[32] = {
      0,  1, 28,  2, 29, 14, 24,  3, 30, 22, 20, 15, 25, 17,  4,  8,
@@ -157,465 +133,405 @@ static INLINE int32_t sine_mul_q8_i32(int32_t a, uint16_t b) {
     return __fast_mul(a, (int32_t) b) >> 8;
 }
 
-// bend: 0-16383, center 8192. Returns multiplier ×10000
-static INLINE int32_t calc_pitch_bend(const int bend) {
-    // Map bend (0..16383) to fixed-point position in table (0..24), scaled by 256 for lerp
-    // pos = 24 * 256 * (bend - 0) / 16383 = 6144 * bend / 16383
-    const int32_t pos = (int32_t) bend * 6144 / 16383; // 0..6144
-    const int idx = pos >> 8; // 0..24
-    if (idx >= 24) return pitch_bend_table[24];
-    const int frac = pos & 255; // 0..255
-    return pitch_bend_table[idx] + (((pitch_bend_table[idx + 1] - pitch_bend_table[idx]) * frac) >> 8);
+static inline uint16_t pan_left_q8(uint8_t pan) {
+    if (pan <= 64u) { return 256u; }
+    uint32_t x = 127u - (uint32_t)pan;
+    return (uint16_t)((x << 2) + ((x + 8u) >> 4));
 }
 
-#define SIN_STEP (SOUND_FREQUENCY * 100 / 4096)
-
-// Map a 12-bit phase index (0..4095, = one full period) to the quarter-wave
-// table with sign/mirror reconstruction. Returns the Q8 sample (±32512); the
-// melodic path multiplies by velocity then shifts >>8.
-//
-// A nested ternary — kept deliberately. Measured against a branchless quadrant
-// fold (XOR/subtract sign mask), the ternary is faster on BOTH targets (ARM
-// disassembly, -O2): on Cortex-M33 the compiler lowers it to IT-block
-// conditional moves (no real branch) at ~12 cyc vs ~14 for the fold; on M0+ the
-// taken-branch penalty is only ~1 cyc each, while the fold balloons — no UBFX,
-// so every bit-field extract becomes a shift+and chain — to 19 instrs / ~22 cyc
-// flat vs the ternary's 15-25 (avg ~21). Branches are cheap enough here on both.
-static INLINE int32_t sine_from_index(const uint32_t index) {
-    return index < 2048
-               ? sin16_q8[index < 1024 ? index : 2047 - index]
-               : -sin16_q8[index < 3072 ? index - 2048 : 4095 - index];
+static inline uint16_t pan_right_q8(uint8_t pan) {
+    return (pan >= 64u) ? 256u : (uint16_t)((uint32_t)pan << 2);
 }
 
-// Drum path: angle->index form (fixed frequencies, short bursts), scaled back to
-// the ±127 unit the noise generator and drum mixes work in.
-static INLINE int32_t sine_lookup(const uint32_t angle) {
-    return sine_from_index((angle / SIN_STEP) & 4095) >> 8;
+static inline void sine_pan(midi_voice_t *v, uint8_t pan) {
+    v->pan_l_q8 = pan_left_q8(pan);
+    v->pan_r_q8 = pan_right_q8(pan);
 }
 
-// Phase increment per sample for a free-running uint32 accumulator whose top
-// 12 bits index the sine table: inc = freq_m100 * 2^32 / (100 * SOUND_FREQUENCY).
-// Computed only on note-on / pitch-bend, never in the per-sample loop.
-static INLINE uint32_t calc_phase_inc(const int32_t frequency_m100) {
-    return (uint32_t) (((uint64_t) (uint32_t) frequency_m100 << 32) /
-                       (100u * (uint32_t) SOUND_FREQUENCY));
+static uint16_t calc_pitch_bend_q14(uint32_t bend, uint8_t bend_range) {
+    if (bend == 8192u || bend_range == 0u) {
+        return 16384u;
+    }
+    int32_t diff = (int32_t)bend - 8192;
+    int32_t delta = diff * bend_range;
+    int32_t pos = 3072 + ((delta + 16) >> 5);
+    if (pos <= 0) {
+        return k_pitch_bend_q14[0];
+    }
+    if (pos >= 6144) {
+        return k_pitch_bend_q14[24];
+    }
+    uint32_t idx = (uint32_t)pos >> 8;
+    uint32_t frac = (uint32_t)pos & 255u;
+    uint32_t a = k_pitch_bend_q14[idx];
+    uint32_t b = k_pitch_bend_q14[idx + 1u];
+    return (uint16_t)(a + (((b - a) * frac) >> 8));
 }
 
-static INLINE uint16_t pan_left_q8(uint8_t pan) {
-    return pan <= 64 ? 256u : (uint16_t) (((uint32_t) (127u - pan) * 256u + 31u) / 63u);
+static inline uint32_t calc_note_inc(uint8_t note, uint16_t pitch_q14) {
+    uint32_t base = k_note_phase_inc[note];
+    if (pitch_q14 == 16384u) return base;
+    return ((base >> 15) * pitch_q14 << 1) + ((base & 0x7FFFu) * pitch_q14 >> 14);
 }
 
-static INLINE uint16_t pan_right_q8(uint8_t pan) {
-    return pan >= 64 ? 256u : (uint16_t) (((uint32_t) pan * 256u + 32u) >> 6);
+static inline uint32_t chan_level(const midi_channel_t *ch) {
+    return (ch->volume * ch->expression) >> 7;
 }
 
-static INLINE int16_t generate_noise() {
-    // Linear feedback shift register for white noise
-    noise_seed = (noise_seed >> 1) ^ (-(noise_seed & 1) & 0xD0000001);
-    return (int16_t) ((noise_seed & 0xFFFF) - 0x8000) >> 8;
+static inline void set_gain_ramp(midi_voice_t *v) {
+    v->u.mel.gain_inc = (((int32_t)v->velocity << 8) - v->u.mel.gain_q8) >> 8;
 }
 
-// Bright "metallic" noise for cymbals/hats: a second-order high-pass (double
-// first-difference, +12 dB/oct) of the white LFSR. Flat white noise sounds like
-// static/"shh"; pushing the energy up top gives the "tss" shimmer of a real
-// cymbal. State is global - all cymbals are bright noise, so sharing it is
-// inaudible. Output is in the same ±127 unit as generate_noise().
-static int16_t metal_d1 = 0, metal_d2 = 0;
-static INLINE int16_t generate_metal(void) {
-    const int16_t n = generate_noise();
-    const int16_t d1 = (int16_t) (n - metal_d1);
-    const int16_t hp = (int16_t) (d1 - metal_d2);
-    metal_d1 = n;
-    metal_d2 = d1;
-    return (int16_t) (hp >> 1);   // normalise the +12 dB/oct gain back toward ±127
+static inline uint8_t scale_sustain(uint8_t vel, uint8_t sustain_level) {
+    return (uint8_t)(((uint32_t)vel * sustain_level * 328u) >> 16);
 }
 
-// Drum-specific synthesis
-static INLINE int32_t generate_drum_sample(midi_voice_t *voice, const uint16_t sample_position) {
-    int32_t sample = 0;
+static uint8_t melodic_velocity(const midi_voice_t *v) {
+    const gm_envelope_t *env = &gm_envelopes[v->program];
+    uint32_t vel = (chan_level(&midi_channels[v->channel]) * v->velocity_base) >> 7;
+    vel = (vel * env->gain) >> 7;
+    if (v->note < 60) {
+        uint32_t floor = v->timbre == 0 ? 102u : 154u;
+        uint32_t trim = v->note <= 24 ? floor : floor + ((v->note - 24u) * (256u - floor) * 114u >> 12);
+        vel = (vel * trim) >> 8;
+    }
+    return vel > 255 ? 255 : (uint8_t)vel;
+}
 
-    // Amplitude = body + fast attack transient. The transient peaks ~2x the body
-    // and collapses in a few ms, so the hit snaps/punches instead of being flat.
-    const int32_t amp = (int32_t) ((voice->drum_env + voice->drum_punch) >> 16);
+static int find_voice(uint8_t ch, uint8_t note) {
+    for (uint32_t mask = active_voice_bitmask; mask; mask &= mask - 1) {
+        unsigned i = midi_ctz32(mask);
+        if (midi_voices[i].channel == ch && midi_voices[i].note == note) return (int)i;
+    }
+    return -1;
+}
 
-    // Synthesis type cached at note-on (see parse_midi)
-    switch (voice->drum_type) {
-        case DRUM_T_KICK: {
-            // KICK: pitch sweep ~5x -> 1x over the first ~512 samples (~23 ms) via
-            // the phase accumulator. Continuous phase = a real "click->thud" with
-            // audible midrange, not the click-per-block the old freq*position
-            // lookup produced and not pure sub-bass you can't hear on small speakers.
-            uint32_t inc = voice->phase_inc;
-            if (sample_position < 512)
-                inc += __fast_mul(voice->phase_inc >> 7, (uint32_t) (512 - sample_position));
-            voice->phase += inc;
-            const int32_t tone = sine_from_index(voice->phase >> 20) >> 8; // ±127
+static unsigned alloc_voice_slot(uint8_t ch, uint8_t note) {
+    int old = find_voice(ch, note);
+    if (old >= 0) return (unsigned)old;
+    if (~active_voice_bitmask) return midi_ctz32(~active_voice_bitmask);
 
-            if (sample_position < 64)                 // bright beater click
-                sample = __fast_mul(amp, generate_noise());
-            sample += __fast_mul(amp, tone);
-            break;
-        }
-
-        case DRUM_T_SNARE: {
-            // SNARE: bright noise over a short ~180 Hz body tone.
-            const int32_t tone = sine_lookup(__fast_mul(18000, sample_position));
-            const int16_t noise = generate_noise();
-            sample = __fast_mul(amp, (noise * 7 + tone * 3) / 10);
-            break;
-        }
-
-        case DRUM_T_TOM: {
-            // TOM: tonal drum, pitch from the note (phase accumulator) + a touch
-            // of noise on the attack.
-            voice->phase += voice->phase_inc;
-            const int32_t tone = sine_from_index(voice->phase >> 20) >> 8; // ±127
-            const int16_t noise = generate_noise();
-            sample = __fast_mul(amp, tone + (noise >> 2));
-            break;
-        }
-
-        case DRUM_T_HIHAT_C:
-        case DRUM_T_HIHAT_O: {
-            // HI-HAT: bright high-passed "tss" noise. Open vs closed differ only
-            // in the envelope decay rate (drum_decay table).
-            sample = __fast_mul(amp, generate_metal());
-            break;
-        }
-
-        case DRUM_T_CRASH: {
-            // CRASH: dense bright shimmer (two metal layers) for a long wash.
-            sample = __fast_mul(amp, generate_metal() + generate_metal());
-            break;
-        }
-
-        case DRUM_T_RIDE: {
-            // RIDE: tonal 500 Hz "ping" + bright metallic wash.
-            const int32_t ping = sine_lookup(__fast_mul(50000, sample_position));
-            sample = __fast_mul(amp, (ping + generate_metal()) >> 1);
-            break;
-        }
-
-        case DRUM_T_COWBELL: {
-            // COWBELL: pure ~800 Hz tone.
-            const int32_t tone = sine_lookup(__fast_mul(80000, sample_position));
-            sample = __fast_mul(amp, tone);
-            break;
-        }
-
-        case DRUM_T_STICK:
-        case DRUM_T_CLAP:
-        default: {
-            // STICK / CLAP / GENERIC: shaped noise burst (length set by decay).
-            sample = __fast_mul(amp, generate_noise());
-            break;
+    /* Reuse quiet release tails before held notes. Protect percussion attacks. */
+    unsigned best = 0, score = UINT32_MAX;
+    for (unsigned i = 0; i < MAX_MIDI_VOICES; ++i) {
+        const midi_voice_t *v = &midi_voices[i];
+        unsigned rank = v->velocity + (v->channel == 9 ? 512u : v->held ? 256u : 0u);
+        if (rank < score) {
+            score = rank;
+            best = i;
         }
     }
-
-    // Natural exponential tail; the caller frees the slot once it goes inaudible.
-    voice->drum_env   -= voice->drum_env   >> voice->decay_shift;
-    voice->drum_punch -= voice->drum_punch >> 6;   // ~3 ms transient: the punch
-    // Full level (drum body ~= one melodic voice, attack ~3x); the int32 mix in
-    // midi_sample saturates, so the loud transient is what makes drums cut through.
-    return sample;
+    return best;
 }
 
-static INLINE void midi_sample_stereo(int16_t *out_l, int16_t *out_r) {
-    if (__builtin_expect(!active_voice_bitmask, 0)) {
-        *out_l = 0;
-        *out_r = 0;
+static void release_voice(unsigned slot) {
+    midi_voice_t *v = &midi_voices[slot];
+    v->held = SINE_RELEASED;
+    if (v->channel == 9) {
+        active_voice_bitmask &= ~(1u << slot);
         return;
     }
-
-    int32_t l = 0, r = 0;
-    uint32_t active_voices = active_voice_bitmask;
-
-    do {
-        const uint32_t voice_index = midi_ctz32(active_voices);
-        const uint32_t voice_bit = 1U << voice_index;
-        active_voices ^= voice_bit;
-
-        midi_voice_t *__restrict voice = &midi_voices[voice_index];
-        const uint16_t sample_position = voice->sample_position++;
-        int32_t v = 0;
-
-        if (voice->channel == 9) {
-            v = generate_drum_sample(voice, sample_position);
-            if (voice->drum_env < (1u << 16)) {
-                active_voice_bitmask &= ~voice_bit;
-            }
-        } else {
-            if (__builtin_expect((sample_position & 255) == 0 && sample_position > 0, 0)) {
-                if (voice->attack_target) {
-                    voice->velocity += ((voice->attack_target - voice->velocity) >> voice->decay_shift) | 1;
-                    if (voice->velocity >= voice->attack_target) {
-                        voice->velocity = voice->attack_target;
-                        voice->attack_target = 0;
-                        const gm_envelope_t *env = &gm_envelopes[midi_channels[voice->channel].program];
-                        voice->decay_shift = env->decay_shift;
-                    }
-                } else {
-                    const uint8_t target = voice->sustain_level;
-                    if (voice->velocity > target) {
-                        voice->velocity -= ((voice->velocity - target) >> voice->decay_shift) | 1;
-                    }
-                }
-                voice->gain_inc = (((int32_t) voice->velocity << 8) - voice->gain_q8) >> 8;
-                if (voice->velocity == 0 && voice->gain_q8 < 256) {
-                    active_voice_bitmask &= ~voice_bit;
-                    continue;
-                }
-            }
-
-            const int32_t sine_val = sine_from_index(voice->phase >> 20);
-            voice->phase += voice->phase_inc;
-            voice->gain_q8 += voice->gain_inc;
-            v = MIDI_MULH_Q16(voice->gain_q8, sine_val);
-        }
-
-        l += sine_mul_q8_i32(v, voice->pan_l_q8);
-        r += sine_mul_q8_i32(v, voice->pan_r_q8);
-    } while (active_voices);
-
-    l >>= 2;
-    r >>= 2;
-    *out_l = (int16_t) MIDI_SAT_S16(l);
-    *out_r = (int16_t) MIDI_SAT_S16(r);
+    v->attack_target = v->sustain_level = 0;
+    v->decay_shift = 2;
+    if (v->velocity) v->velocity -= (v->velocity >> 2) | 1u;
+    set_gain_ramp(v);
 }
 
-// Optimized pitch bend calculation with lookup table or approximation
-static INLINE int32_t apply_pitch(const int32_t base_frequency, const int32_t cents) {
-    // Optimized: avoid division if cents is zero
-    return __builtin_expect(cents == 0, 1) ? base_frequency : (base_frequency * cents + 5000) / 10000;
-}
-
-// Key-tracking amplitude: a pure sine concentrates all its energy at the
-// fundamental, so low notes read far louder than mid/high ones (measured +4..+8
-// dB vs a harmonic reference on the same MIDI). Trim the low range to match.
-// Flat above MIDI 60 (C4), linear ramp to x0.4 (-8 dB) at MIDI 24 and below.
-// Q8, 256 = unity. Control-rate only (note-on / volume-CC), never per-sample.
-static INLINE uint16_t note_gain_q8(const uint8_t note) {
-    if (note >= 60) return 256u;
-    if (note <= 24) return 102u;                                   // 0.40 (-8 dB)
-    return (uint16_t) (102u + ((uint32_t) (note - 24) * (256u - 102u)) / (60u - 24u));
-}
-
-static INLINE uint8_t melodic_velocity(uint8_t channel, uint8_t note, uint8_t velocity) {
-    const gm_envelope_t *env = &gm_envelopes[midi_channels[channel].program];
-    uint16_t v = ((uint16_t) midi_channels[channel].volume * velocity) >> 7;
-    v = (v * env->gain) >> 7;
-    v = (v * note_gain_q8(note)) >> 8;                             // key-tracking bass trim
-    return v > 255 ? 255 : (uint8_t) v;
-}
-
-static INLINE void parse_midi(const midi_command_t *message) {
-    const uint8_t channel = message->command & 0xf;
-
-    switch (message->command >> 4) {
-        case 0x9: // Note ON
-            if (__builtin_expect(message->velocity != 0, 1)) {
-                // Kill previous voice with same note+channel (MIDI spec: re-trigger)
-                {
-                    uint32_t voices_to_check = active_voice_bitmask;
-                    while (voices_to_check) {
-                        const uint32_t vs = __builtin_ctz(voices_to_check);
-                        voices_to_check &= ~(1U << vs);
-                        if (midi_voices[vs].channel == channel && midi_voices[vs].note == message->note) {
-                            CLEAR_ACTIVE_VOICE(vs);
-                            break;
-                        }
-                    }
-                }
-
-                // Find free voice slot using bit operations
-                const uint32_t free_voices = ~active_voice_bitmask;
-                if (__builtin_expect(free_voices != 0, 1)) {
-                    const uint32_t voice_slot = __builtin_ctz(free_voices);
-                    if (voice_slot < MAX_MIDI_VOICES) {
-                        midi_voice_t *__restrict voice = &midi_voices[voice_slot];
-
-                        // Initialize voice data
-                        voice->sample_position = 0;
-                        voice->phase = 0;
-                        voice->channel = channel;
-                        voice->note = message->note;
-                        voice->velocity_base = message->velocity;
-                        voice->pan_l_q8 = pan_left_q8(midi_channels[channel].pan);
-                        voice->pan_r_q8 = pan_right_q8(midi_channels[channel].pan);
-
-                        // Cache the percussion synthesis type once (channel 9)
-                        voice->drum_type = (message->note >= 35 && message->note <= 81)
-                                               ? drum_type_map[message->note - 35]
-                                               : DRUM_T_GENERIC;
-
-                        // Apply pitch bend and volume in one go
-                        voice->frequency_m100 = apply_pitch(
-                            note_frequencies_m_100[message->note],
-                            midi_channels[channel].pitch
-                        );
-                        voice->phase_inc = calc_phase_inc(voice->frequency_m100);
-
-                        voice->velocity = (channel == 9)
-                                          ? (uint8_t) (((uint16_t) midi_channels[channel].volume * message->velocity) >> 7)
-                                          : melodic_velocity(channel, message->note, message->velocity);
-
-                        // Percussion (channel 9): seed the exponential drum
-                        // envelope and pick the per-type decay rate. The melodic
-                        // envelope fields below are then unused for this voice.
-                        if (channel == 9) {
-                            voice->drum_env = (((uint32_t) voice->velocity * DRUM_BODY_GAIN) >> 7) << 16;
-                            voice->drum_punch = (((uint32_t) voice->velocity * DRUM_PUNCH_GAIN) >> 7) << 16;
-                            voice->decay_shift = drum_decay[voice->drum_type];
-                            SET_ACTIVE_VOICE(voice_slot);
-                            break;
-                        }
-
-                        // Set envelope from GM program table
-                        const gm_envelope_t *env = &gm_envelopes[midi_channels[channel].program];
-                        voice->sustain_level = (uint8_t) (((uint16_t) voice->velocity * env->sustain_level) / 200u);
-                        if (env->attack_shift) {
-                            // Slow attack: start from zero, rise to target
-                            voice->attack_target = voice->velocity;
-                            voice->velocity = 0;
-                            voice->decay_shift = env->attack_shift;
-                        } else {
-                            // Instant attack
-                            voice->attack_target = 0;
-                            voice->decay_shift = env->decay_shift;
-                        }
-
-                        // Start the audio-rate gain at zero and ramp to the
-                        // current level over the first 256 samples: an instant
-                        // attack gets a click-free ~11 ms fade-in; a slow attack
-                        // (velocity == 0 now) stays silent until the ADSR lifts it.
-                        voice->gain_q8 = 0;
-                        voice->gain_inc = voice->velocity;
-
-                        SET_ACTIVE_VOICE(voice_slot);
-                        break;
-                    }
-                }
-            }
-            [[fallthrough]]; // Note On with velocity 0 is Note Off.
-        case 0x8: // Note OFF
-            /* Probably we should
-             * Find the first and last entry in the voices list with matching channel, key and look up the smallest play position
-             */
-            if (!IS_CHANNEL_SUSTAIN(channel)) {
-                // Optimized voice search with early termination
-                uint32_t voices_to_check = active_voice_bitmask;
-                while (voices_to_check) {
-                    const uint32_t voice_slot = __builtin_ctz(voices_to_check);
-                    voices_to_check &= ~(1U << voice_slot);
-
-                    midi_voice_t *__restrict voice = &midi_voices[voice_slot];
-                    if (voice->channel == channel && voice->note == message->note) {
-                        if (__builtin_expect(channel == 9, 0)) {
-                            CLEAR_ACTIVE_VOICE(voice_slot);
-                        } else {
-                            // Switch to release: fast exponential decay to zero
-                            voice->attack_target = 0;
-                            voice->sustain_level = 0;
-                            voice->decay_shift = 2;
-                        }
-                        break;
-                    }
-                }
-            }
-            break;
-
-
-        case 0xB: // Controller Change
-            switch (message->note) {
-                case 0x7: // Volume change
-                    debug_log("[MIDI] Channel %i volume %i\n", channel, midi_channels[channel].volume);
-                    midi_channels[channel].volume = message->velocity;
-                    for (int voice_slot = 0; voice_slot < MAX_MIDI_VOICES; ++voice_slot) {
-                        if (midi_voices[voice_slot].channel == channel) {
-                            const uint8_t new_vel = (channel == 9)
-                                                    ? (uint8_t) (((uint16_t) message->velocity * midi_voices[voice_slot].velocity_base) >> 7)
-                                                    : melodic_velocity(channel, midi_voices[voice_slot].note, midi_voices[voice_slot].velocity_base);
-                            midi_voices[voice_slot].velocity = new_vel;
-                            if (midi_voices[voice_slot].attack_target)
-                                midi_voices[voice_slot].attack_target = new_vel;
-                        }
-                    }
-                    break;
-                case 0x0A: //  Left-right pan
-                    midi_channels[channel].pan = message->velocity & 0x7f;
-                    break;
-                case 0x40: // Sustain
-                    if (message->velocity & 64) {
-                        SET_CHANNEL_SUSTAIN(channel);
-                    } else {
-                        CLEAR_CHANNEL_SUSTAIN(channel);
-
-                        for (int voice_slot = 0; voice_slot < MAX_MIDI_VOICES; ++voice_slot)
-                            if (midi_voices[voice_slot].channel == channel) {
-                                if (channel == 9) {
-                                    CLEAR_ACTIVE_VOICE(voice_slot);
-                                } else {
-                                    // Switch to release: fast decay to zero
-                                    midi_voices[voice_slot].attack_target = 0;
-                                    midi_voices[voice_slot].sustain_level = 0;
-                                    midi_voices[voice_slot].decay_shift = 2;
-                                }
-                            }
-                    }
-                    debug_log("[MIDI] Channel %i sustain %i\n", channel, message->velocity);
-
-                    break;
-                case 0x78: // All Sound Off
-                case 0x7b: // All Notes Off
-                    active_voice_bitmask = 0;
-                    channels_sustain_bitmask = 0;
-                    memset(midi_voices, 0, sizeof(midi_voices));
-                    /*
-                                    for (int voice_number = 0; voice_number < MAX_MIDI_VOICES; ++voice_number)
-                                        midi_voices[voice_number].playing = 0;
-                    */
-                    break;
-                case 0x79: // all controllers off
-                    memset(midi_channels, 0, sizeof(midi_channel_t) * MIDI_CHANNELS);
-                    for (int i = 0; i < MIDI_CHANNELS; i++) {
-                        midi_channels[i].volume = 100;
-                        midi_channels[i].pan = 64;
-                    }
-                    break;
-                default:
-                    debug_log("[MIDI] Unknown channel %i controller %02x %02x\n", channel, message->note,
-                              message->velocity);
-            }
-            break;
-
-        case 0xC: // Channel Program
-            midi_channels[channel].program = message->note;
-
-            for (int voice_slot = 0; voice_slot < MAX_MIDI_VOICES; ++voice_slot)
-                if (midi_voices[voice_slot].channel == channel) {
-                    CLEAR_ACTIVE_VOICE(voice_slot);
-                }
-
-            debug_log("[MIDI] Channel %i program %i\n", message->command & 0xf, message->note);
-            break;
-        case 0xE: {
-            const int pitch_bend = (message->velocity * 128 + message->note);
-            const int cents = calc_pitch_bend(pitch_bend);
-            midi_channels[channel].pitch = cents;
-            debug_log("[MIDI] Channel %i pitch_bend %i cents %i 44000->%i\n", channel, pitch_bend - 8192, cents,
-                      apply_pitch(44000, cents));
-            for (int voice_slot = 0; voice_slot < MAX_MIDI_VOICES; ++voice_slot)
-                if (midi_voices[voice_slot].channel == channel) {
-                    midi_voices[voice_slot].frequency_m100 = apply_pitch(
-                        note_frequencies_m_100[midi_voices[voice_slot].note], cents);
-                    midi_voices[voice_slot].phase_inc = calc_phase_inc(
-                        midi_voices[voice_slot].frequency_m100);
-                }
-            break;
-        }
-        default:
-            debug_log("[MIDI] Unknown channel %i command %x message %04x \n", channel, message->command >> 4,
-                      midi_command);
-            break;
+static void note_off(unsigned slot) {
+    if (midi_voices[slot].held != SINE_KEY_DOWN) return;
+    if (channels_sustain_bitmask & (1u << midi_voices[slot].channel)) {
+        midi_voices[slot].held = SINE_PEDAL_HELD;
+    } else {
+        release_voice(slot);
     }
+}
+
+static void set_sustain(uint8_t ch, int down) {
+    if (down) {
+        channels_sustain_bitmask |= 1u << ch;
+        return;
+    }
+    channels_sustain_bitmask &= ~(1u << ch);
+    for (uint32_t mask = active_voice_bitmask; mask; mask &= mask - 1) {
+        unsigned i = midi_ctz32(mask);
+        if (midi_voices[i].channel == ch && midi_voices[i].held == SINE_PEDAL_HELD) release_voice(i);
+    }
+}
+
+static void update_channel_gain(uint8_t ch) {
+    for (uint32_t mask = active_voice_bitmask; mask; mask &= mask - 1) {
+        midi_voice_t *v = &midi_voices[midi_ctz32(mask)];
+        if (v->channel != ch || !v->held || ch == 9) continue;
+        uint8_t vel = melodic_velocity(v);
+        v->sustain_level = scale_sustain(vel, gm_envelopes[v->program].sustain_level);
+        if (v->attack_target && vel > v->velocity) {
+            v->attack_target = vel;
+        } else if (v->sustain_level || vel < v->velocity) {
+            v->attack_target = 0;
+            v->velocity = vel;
+            set_gain_ramp(v);
+        }
+    }
+}
+
+static void update_pitch(uint8_t ch) {
+    midi_channel_t *c = &midi_channels[ch];
+    c->pitch_q14 = calc_pitch_bend_q14(c->bend, c->bend_range);
+    if (ch == 9) return;
+    for (uint32_t mask = active_voice_bitmask; mask; mask &= mask - 1) {
+        midi_voice_t *v = &midi_voices[midi_ctz32(mask)];
+        if (v->channel == ch) v->phase_inc = calc_note_inc(v->note, c->pitch_q14);
+    }
+}
+
+#ifdef MIDI_SYNTH_MT32
+static void midi_engine_bend_range(uint8_t semitones) {
+    for (unsigned ch = 0; ch < MIDI_CHANNELS; ++ch) {
+        midi_channels[ch].bend_range = semitones;
+        update_pitch(ch);
+    }
+}
+#endif
+
+static void note_on(uint8_t ch, uint8_t note, uint8_t velocity) {
+    midi_channel_t *c = &midi_channels[ch];
+    uint8_t drum = DRUM_T_GENERIC;
+    if (ch == 9 && note >= 35 && note <= 81) {
+        drum = drum_type_map[note - 35];
+        if (drum == DRUM_T_HIHAT_C) {
+            for (uint32_t mask = active_voice_bitmask; mask; mask &= mask - 1) {
+                unsigned i = midi_ctz32(mask);
+                if (midi_voices[i].channel == 9 && midi_voices[i].timbre == DRUM_T_HIHAT_O)
+                    active_voice_bitmask &= ~(1u << i);
+            }
+        }
+    }
+    unsigned slot = alloc_voice_slot(ch, note);
+    active_voice_bitmask &= ~(1u << slot);
+    midi_voice_t *v = &midi_voices[slot];
+    v->channel = ch;
+    v->note = note;
+    v->program = c->program;
+    v->held = SINE_KEY_DOWN;
+    v->velocity_base = velocity;
+    v->phase = v->sample_pos = 0;
+    v->phase_inc = calc_note_inc(note, c->pitch_q14);
+    sine_pan(v, c->pan);
+    if (ch == 9) {
+        v->timbre = drum;
+        if (drum == DRUM_T_SNARE) v->phase_inc = DRUM_INC_SNARE;
+        if (drum == DRUM_T_RIDE) v->phase_inc = DRUM_INC_RIDE;
+        if (drum == DRUM_T_COWBELL) v->phase_inc = DRUM_INC_COWBELL;
+        v->velocity = (chan_level(c) * velocity) >> 7;
+        v->u.drum.env = ((v->velocity * DRUM_BODY_GAIN) >> 7) << 16;
+        v->u.drum.punch = ((v->velocity * DRUM_PUNCH_GAIN) >> 7) << 16;
+        v->decay_shift = drum_decay[drum];
+    } else {
+        /* Limit upper harmonics on high notes. */
+        v->timbre = note > 84 ? 0 : k_gm_wave[v->program];
+        const gm_envelope_t *env = &gm_envelopes[v->program];
+        uint8_t vel = melodic_velocity(v);
+        v->sustain_level = scale_sustain(vel, env->sustain_level);
+        v->attack_target = env->attack_shift ? vel : 0;
+        v->velocity = env->attack_shift ? 0 : vel;
+        v->decay_shift = env->attack_shift ? env->attack_shift : env->decay_shift;
+        v->u.mel.gain_q8 = 0;
+        v->u.mel.gain_inc = v->velocity;
+    }
+    active_voice_bitmask |= 1u << slot;
+}
+
+static void control_change(uint8_t ch, uint8_t cc, uint8_t value) {
+    midi_channel_t *c = &midi_channels[ch];
+    switch (cc) {
+    case 7: c->volume = value; update_channel_gain(ch); break;
+    case 11: c->expression = value; update_channel_gain(ch); break;
+    case 10:
+        c->pan = value;
+        for (uint32_t mask = active_voice_bitmask; mask; mask &= mask - 1) {
+            midi_voice_t *v = &midi_voices[midi_ctz32(mask)];
+            if (v->channel == ch) sine_pan(v, value);
+        }
+        break;
+    case 64: set_sustain(ch, value >= 64); break;
+    case 98:
+    case 99: c->rpn_flags = 0; break;
+    case 100: c->rpn_flags = (c->rpn_flags & 1u) | (value == 0 ? 2u : 0u); break;
+    case 101: c->rpn_flags = (c->rpn_flags & 2u) | (value == 0 ? 1u : 0u); break;
+    case 6:
+        if (c->rpn_flags == 3) {
+            c->bend_range = value > 12 ? 12 : value;
+            update_pitch(ch);
+        }
+        break;
+    case 120:
+    case 123:
+        for (uint32_t mask = active_voice_bitmask; mask; mask &= mask - 1) {
+            unsigned i = midi_ctz32(mask);
+            if (midi_voices[i].channel != ch) continue;
+            if (cc == 120) active_voice_bitmask &= ~(1u << i);
+            else note_off(i);
+        }
+        break;
+    case 121:
+        set_sustain(ch, 0);
+        c->expression = 127;
+        c->rpn_flags = 0;
+        c->bend = 8192;
+        c->bend_range = midi_default_bend();
+        update_pitch(ch);
+        update_channel_gain(ch);
+        break;
+    }
+}
+
+static void midi_engine_event(const midi_command_t *event) {
+    uint8_t ch = event->command & 15u;
+    uint8_t d1 = event->note & 127u, d2 = event->velocity & 127u;
+    switch (event->command >> 4) {
+    case 9:
+        if (d2) { note_on(ch, d1, d2); break; }
+        /* fall through */
+    case 8: {
+        int slot = find_voice(ch, d1);
+        if (slot >= 0) note_off((unsigned)slot);
+        break;
+    }
+    case 11: control_change(ch, d1, d2); break;
+    case 12: midi_channels[ch].program = d1; break;
+    case 14:
+        midi_channels[ch].bend = (d2 << 7) | d1;
+        update_pitch(ch);
+        break;
+    }
+}
+
+static inline int32_t drum_noise(void) {
+    uint32_t s = noise_seed;
+    s = (s >> 1) ^ ((0u - (s & 1u)) & 0xD0000001u);
+    noise_seed = s;
+    return (int32_t)((s >> 8) & 0xFFu) - 128;
+}
+
+static inline int32_t drum_metal(void) {
+    int32_t n = drum_noise();
+    int32_t d1 = n - (int32_t)metal_d1;
+    int32_t hp = d1 - (int32_t)metal_d2;
+    metal_d1 = (int16_t)n;
+    metal_d2 = (int16_t)d1;
+    return hp >> 1;
+}
+
+static inline int32_t drum_sample(midi_voice_t *v) {
+    int32_t amp = (int32_t)((v->u.drum.env + v->u.drum.punch) >> 16);
+    v->u.drum.env -= v->u.drum.env >> v->decay_shift;
+    v->u.drum.punch -= v->u.drum.punch >> 6;
+    uint16_t pos = v->sample_pos++;
+    uint32_t inc = v->phase_inc;
+    if (v->timbre == DRUM_T_KICK && pos < 512) inc += (inc >> 7) * (512u - pos);
+    v->phase += inc;
+    int32_t tone = k_midi_waves[0][v->phase >> 23] >> 8;
+    switch (v->timbre) {
+    case DRUM_T_KICK: return amp * (tone + (pos < 64 ? drum_noise() : 0));
+    case DRUM_T_SNARE: return amp * (((drum_noise() * 7 + tone * 3) * 26) >> 8);
+    case DRUM_T_TOM: return amp * (tone + (drum_noise() >> 2));
+    case DRUM_T_HIHAT_C:
+    case DRUM_T_HIHAT_O: return amp * drum_metal();
+    case DRUM_T_CRASH: return amp * (drum_metal() + drum_metal());
+    case DRUM_T_RIDE: return amp * ((tone + drum_metal()) >> 1);
+    case DRUM_T_COWBELL: return amp * tone;
+    default: return amp * drum_noise();
+    }
+}
+
+static inline int advance_envelope(midi_voice_t *v) {
+    if (v->attack_target) {
+        v->velocity += ((v->attack_target - v->velocity) >> v->decay_shift) | 1;
+        if (v->velocity >= v->attack_target) {
+            v->velocity = v->attack_target;
+            v->attack_target = 0;
+            v->decay_shift = gm_envelopes[v->program].decay_shift;
+        }
+    } else if (v->velocity > v->sustain_level) {
+        v->velocity -= ((v->velocity - v->sustain_level) >> v->decay_shift) | 1;
+    }
+    set_gain_ramp(v);
+    return v->velocity || v->u.mel.gain_q8 >= 256 || (v->held && gm_envelopes[v->program].sustain_level);
+}
+
+#ifdef MIDI_SYNTH_M0
+_Static_assert(offsetof(midi_voice_t, pan_l_q8) == 8 && offsetof(midi_voice_t, pan_r_q8) == 10 &&
+               offsetof(midi_voice_t, phase) == 16 && offsetof(midi_voice_t, phase_inc) == 20 &&
+               offsetof(midi_voice_t, u.mel.gain_q8) == 24 && offsetof(midi_voice_t, u.mel.gain_inc) == 28,
+               "MIDI assembly voice layout");
+extern void midi_melodic16_m0(midi_voice_t *, const int16_t *, int32_t *, int32_t *);
+#endif
+
+static inline void mix_melodic(midi_voice_t *v, int32_t *left, int32_t *right, unsigned count) {
+    const int16_t *wave = k_midi_waves[v->timbre];
+#ifdef MIDI_SYNTH_M0
+    if (count == MIDI_BLOCK_SAMPLES) {
+        midi_melodic16_m0(v, wave, left, right);
+        return;
+    }
+#endif
+    for (unsigned i = 0; i < count; ++i) {
+        int16_t sample = wave[v->phase >> 23];
+        v->phase += v->phase_inc;
+        v->u.mel.gain_q8 += v->u.mel.gain_inc;
+        int32_t value = MIDI_MULH_Q16(v->u.mel.gain_q8, sample);
+        if (right) {
+            left[i] += sine_mul_q8_i32(value, v->pan_l_q8);
+            right[i] += sine_mul_q8_i32(value, v->pan_r_q8);
+        } else {
+            left[i] += value;
+        }
+    }
+}
+
+static inline void sine_render(int16_t *out_l, int16_t *out_r, unsigned count) {
+    int32_t mono[MIDI_BLOCK_SAMPLES] = {0};
+    int32_t left[MIDI_BLOCK_SAMPLES] = {0};
+    int32_t right[MIDI_BLOCK_SAMPLES] = {0};
+    for (uint32_t mask = active_voice_bitmask; mask; mask &= mask - 1) {
+        unsigned slot = midi_ctz32(mask);
+        midi_voice_t *v = &midi_voices[slot];
+        if (v->channel == 9) {
+            for (unsigned i = 0; i < count; ++i) {
+                int32_t value = drum_sample(v);
+                left[i] += sine_mul_q8_i32(value, v->pan_l_q8);
+                right[i] += sine_mul_q8_i32(value, v->pan_r_q8);
+            }
+            if (v->u.drum.env < (1u << 16)) active_voice_bitmask &= ~(1u << slot);
+            continue;
+        }
+        int centered = v->pan_l_q8 == 256 && v->pan_r_q8 == 256;
+        /* A caller can mix single frames and blocks across an envelope boundary. */
+        for (unsigned i = 0; i < count;) {
+            if (v->sample_pos == 256) {
+                v->sample_pos = 0;
+                if (!advance_envelope(v)) {
+                    active_voice_bitmask &= ~(1u << slot);
+                    break;
+                }
+            }
+            unsigned n = 256u - v->sample_pos;
+            if (n > count - i) n = count - i;
+            mix_melodic(v, centered ? mono + i : left + i, centered ? NULL : right + i, n);
+            v->sample_pos += n;
+            i += n;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        out_l[i] = MIDI_SAT_S16((mono[i] + left[i]) >> 2);
+        out_r[i] = MIDI_SAT_S16((mono[i] + right[i]) >> 2);
+    }
+}
+
+static INLINE void midi_sample_stereo(int16_t *left, int16_t *right) {
+    sine_render(left, right, 1);
+}
+
+static INLINE void midi_render16(int16_t left[16], int16_t right[16]) {
+    sine_render(left, right, MIDI_BLOCK_SAMPLES);
 }

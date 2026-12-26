@@ -11,7 +11,6 @@
 #include <stdlib.h>
 
 #include "../tools/dls_parse.c.inl"   // file_blob_t, read_entire_file, rd_*, fourcc_is
-#include "smf_parse.c.inl"            // midi_file_t, midi_file_load
 #include "../gm_bank.h"
 
 #define INLINE static inline
@@ -20,6 +19,7 @@
 #endif
 #define WT_MAX_VOICES 32   // match the RP2040 target so A/B stealing is identical
 #include "../wavetable.c.inl"
+#include "smf_parse.c.inl"
 
 // ---- minimal WAV writer ------------------------------------------------------
 
@@ -131,8 +131,7 @@ int main(int argc, char **argv) {
         if (ev->type == MIDI_EVENT_TEMPO) {
             tempo = ev->tempo_us_per_quarter ? ev->tempo_us_per_quarter : 500000;
         } else {
-            midi_command_t cmd = {ev->status, ev->data1, ev->data2, 0};
-            parse_midi(&cmd);
+            midi_play_event(ev);
         }
     }
 

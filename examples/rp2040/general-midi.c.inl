@@ -7,6 +7,8 @@
 // the same either way — what mpu401.c.inl / the emulator call never changes:
 //
 //   * void parse_midi(const midi_command_t *)
+//   * void midi_write_byte(uint8_t byte)       raw input with running status
+//   * void midi_reset(void)                    reset input, voices and controllers
 //   * void midi_sample(int16_t out[2])           stereo render (L,R)
 //   * void midi_cache_release(void)              drop RAM cache (no-op on sine)
 //
@@ -15,7 +17,8 @@
 //                      Needs a v4 gm_bank.bin (dls_pack / gus_pack, no define).
 //   -DMIDI_SYNTH_MULAW     wavetable, 8-bit µ-law PCM (~half the flash, ~38 dB SNR).
 //                      Needs a v5 bank (pack with -DMIDI_SYNTH_MULAW).
-//   -DMIDI_SYNTH_SINE  bank-free sine + LFSR-noise generator (smallest; no bank).
+//   -DMIDI_SYNTH_SINE  six built-in waveforms and synthesized percussion.
+//   -DMIDI_SYNTH_MT32  enable MT-32 mapping for any backend.
 //
 // MIDI_SYNTH_SINE takes precedence when set. MIDI_SYNTH_MULAW affects only the
 // wavetable backend (the sine backend has no PCM, so it is ignored there).
@@ -31,7 +34,7 @@
 #ifdef MIDI_SYNTH_SINE
 
 #ifndef SOUND_FREQUENCY
-#define SOUND_FREQUENCY 22050          // the sine pitch tables are baked for this
+#define SOUND_FREQUENCY 22050
 #endif
 #ifndef __fast_mul
 #define __fast_mul(a, b) ((a) * (b))   // device maps this to a single-cycle MUL

@@ -15,7 +15,9 @@ is identical in all three — see the "Synth Backends" table in
 |--------|--------|---------------|
 | *(none)* | wavetable, 16-bit int PCM | yes — v4 bank (~3 MB flash) |
 | `-DMIDI_SYNTH_MULAW` | wavetable, 8-bit µ-law PCM | yes — v5 bank (~half the flash) |
-| `-DMIDI_SYNTH_SINE` | bank-free sine + LFSR-noise generator | **no bank** |
+| `-DMIDI_SYNTH_SINE` | six built-in waveforms and synthesized percussion | **no bank** |
+
+For any engine, define `MIDI_SYNTH_MT32` to enable [MT-32 mapping](usage.md#mt-32-compatibility). The emulated MPU-401 example sends bytes to `midi_write_byte()` and calls `midi_reset()` on command `FF`.
 
 `MIDI_SYNTH_SINE` takes precedence when set. Build the packer and the engine
 with the same `MIDI_SYNTH_MULAW` setting — the bank's version tag is checked at bind

@@ -2,13 +2,15 @@
 // tick-sorted event stream. Used by the host render harness
 // (examples/wt_render.c) to drive the packed wavetable engine.
 //
-// Requires tools/dls_parse.c.inl to be included first (uses file_blob_t,
-// read_entire_file, free_file_blob, fourcc_is, rd_u16be, rd_u32be).
+// Include the synth and tools/dls_parse.c.inl first.
 #pragma once
 
 typedef enum {
     MIDI_EVENT_CHANNEL,
     MIDI_EVENT_TEMPO,
+#ifdef MIDI_SYNTH_MT32
+    MIDI_EVENT_SYSEX,
+#endif
 } midi_event_type_t;
 
 typedef struct {
@@ -19,7 +21,23 @@ typedef struct {
     uint8_t data1;
     uint8_t data2;
     uint32_t tempo_us_per_quarter;
+#ifdef MIDI_SYNTH_MT32
+    const uint8_t *payload;
+    uint32_t length;
+#endif
 } midi_event_t;
+
+static void midi_play_event(const midi_event_t *ev) {
+#ifdef MIDI_SYNTH_MT32
+    if (ev->type == MIDI_EVENT_SYSEX) {
+        /* F7 marks a continuation in the SMF. The payload contains the actual EOX. */
+        if (ev->status == 0xF0) midi_write_byte(0xF0);
+        for (uint32_t j = 0; j < ev->length; ++j) midi_write_byte(ev->payload[j]);
+        return;
+    }
+#endif
+    parse_midi(&(midi_command_t){ev->status, ev->data1, ev->data2, 0});
+}
 
 typedef struct {
     uint16_t format;
@@ -28,6 +46,9 @@ typedef struct {
     midi_event_t *events;
     size_t event_count;
     size_t event_capacity;
+#ifdef MIDI_SYNTH_MT32
+    file_blob_t source; // SysEx events point into the original file.
+#endif
 } midi_file_t;
 
 static bool midi_reserve_event(midi_file_t *midi) {
@@ -119,6 +140,13 @@ static bool parse_midi_track(const uint8_t *data, size_t file_size, size_t track
         if (b == 0xf0 || b == 0xf7) {
             uint32_t length = 0;
             if (!read_vlq(data, end, &pos, &length) || pos + length > end) return false;
+#ifdef MIDI_SYNTH_MT32
+            midi_event_t event = {
+                .tick = tick, .order = (*order)++, .type = MIDI_EVENT_SYSEX,
+                .status = b, .payload = data + pos, .length = length
+            };
+            if (!midi_add_event(midi, &event)) return false;
+#endif
             pos += length;
             running_status = 0;
             continue;
@@ -171,6 +199,9 @@ static int compare_midi_events(const void *a, const void *b) {
 }
 
 static void midi_file_free(midi_file_t *midi) {
+#ifdef MIDI_SYNTH_MT32
+    free_file_blob(&midi->source);
+#endif
     free(midi->events);
     memset(midi, 0, sizeof(*midi));
 }
@@ -238,6 +269,10 @@ static bool midi_file_load(const char *path, midi_file_t *midi) {
     qsort(midi->events, midi->event_count, sizeof(*midi->events), compare_midi_events);
     fprintf(stderr, "MIDI: format %u, %u tracks, %u TPQ, %zu events loaded from %s\n",
             midi->format, midi->track_count, midi->division, midi->event_count, path);
+#ifdef MIDI_SYNTH_MT32
+    midi->source = blob;
+#else
     free_file_blob(&blob);
+#endif
     return true;
 }

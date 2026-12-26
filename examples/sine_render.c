@@ -4,7 +4,7 @@
 //
 // Drives the SAME engine that runs on the RP2040 (sine/general-midi.c.inl) over
 // a Standard MIDI File and writes a 16-bit stereo WAV. No sound bank is needed:
-// every voice is synthesised from the built-in sine table and noise LFSR. Used
+// voices use six built-in waveforms and a noise LFSR. Used
 // to audition / validate the generator on the desktop before flashing.
 #include <stdint.h>
 #include <stdio.h>
@@ -12,7 +12,6 @@
 #include <string.h>
 
 #include "../tools/dls_parse.c.inl"   // file_blob_t, read_entire_file, free_file_blob, fourcc_is, rd_*
-#include "smf_parse.c.inl"            // midi_file_t, midi_file_load
 
 // ---- engine glue (mirrors what the device includer supplies) -----------------
 #define INLINE inline                // engine writes `static INLINE` (like the device)
@@ -22,6 +21,7 @@
 #define __not_in_flash(x)            // host has no flash sections
 #define __fast_mul(a, b) ((a) * (b)) // device maps this to a single-cycle MUL
 #include "../sine/general-midi.c.inl"
+#include "smf_parse.c.inl"
 
 // ---- minimal stereo WAV writer -----------------------------------------------
 
@@ -70,6 +70,12 @@ static int wav_close(wav_t *w) {
 // ---- sequencer ---------------------------------------------------------------
 
 static void render_block(wav_t *wav, uint64_t samples) {
+    while (samples >= 16) {
+        int16_t left[16], right[16];
+        midi_render16(left, right);
+        for (unsigned i = 0; i < 16; ++i) wav_write(wav, left[i], right[i]);
+        samples -= 16;
+    }
     for (uint64_t i = 0; i < samples; ++i) {
         int16_t l, r;
         midi_sample_stereo(&l, &r);
@@ -120,8 +126,7 @@ int main(int argc, char **argv) {
         if (ev->type == MIDI_EVENT_TEMPO) {
             tempo = ev->tempo_us_per_quarter ? ev->tempo_us_per_quarter : 500000;
         } else {
-            midi_command_t cmd = {ev->status, ev->data1, ev->data2, 0};
-            parse_midi(&cmd);
+            midi_play_event(ev);
         }
     }
 
@@ -129,9 +134,7 @@ int main(int argc, char **argv) {
     // the tail until the mix falls silent (capped so a stuck pad can't hang).
     for (int v = 0; v < MAX_MIDI_VOICES; ++v) {
         if (IS_ACTIVE_VOICE(v) && midi_voices[v].channel != 9) {
-            midi_voices[v].attack_target = 0;
-            midi_voices[v].sustain_level = 0;
-            midi_voices[v].decay_shift = 2;
+            release_voice(v);
         }
     }
     uint64_t tail = (uint64_t) sample_rate * 4u;

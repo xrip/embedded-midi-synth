@@ -15,15 +15,13 @@ enum { STATUS_READY = 0, STATUS_OUTPUT_NOT_READY = 0x40, STATUS_INPUT_NOT_READY 
 uint8_t mpu_status = STATUS_INPUT_NOT_READY;
 uint8_t mpu_rx_data = 0;
 
+#if defined(EMULATED_MIDI)
+#include "general-midi.c.inl"
+#else
 static int midi_pos, midi_len;
 static uint32_t midi_command;
 static int midi_lengths[8] = {3, 3, 3, 3, 2, 2, 3, 1};
 static int midi_insysex;
-
-
-#if defined(EMULATED_MIDI)
-#include "general-midi.c.inl"
-#else
 
 static int midi_id = 0;
 static HMIDIOUT midi_out_device = NULL;
@@ -126,7 +124,9 @@ static INLINE void mpu401_write(uint16_t portnum, uint8_t value) {
                 printf("[MIDI] Unknown %x %x\n", portnum, value);
 #endif
             case 0xFF: // Reset
-#if !defined(EMULATED_MIDI)
+#if defined(EMULATED_MIDI)
+                if (value == 0xFF) midi_reset();
+#else
                 midi_init_once();
 #endif
                 mpu_rx_data = 0xFE; // Ack
@@ -137,6 +137,9 @@ static INLINE void mpu401_write(uint16_t portnum, uint8_t value) {
         return;
     }
 
+#if defined(EMULATED_MIDI)
+    midi_write_byte(value);
+#else
     if (value & 0x80 && !(value == 0xF7 && midi_insysex)) {
         midi_pos = 0;
         midi_len = midi_lengths[value >> 4 & 7];
@@ -146,13 +149,11 @@ static INLINE void mpu401_write(uint16_t portnum, uint8_t value) {
     }
 
     if (midi_insysex) {
-#if !defined(EMULATED_MIDI)
         midi_sysex_data[midi_pos++] = value;
 
         if (value == 0xF7 || midi_pos >= sizeof(midi_sysex_data)) {
             midi_send_sysex();
         }
-#endif
         if (value == 0xF7) {
             midi_insysex = 0;
         }
@@ -162,11 +163,8 @@ static INLINE void mpu401_write(uint16_t portnum, uint8_t value) {
     if (midi_len) {
         midi_command |= value << midi_pos * 8;
         if (++midi_pos == midi_len) {
-#if defined(EMULATED_MIDI)
-            parse_midi((void *)&midi_command);
-#else
             midiOutShortMsg(midi_out_device, midi_command);
-#endif
         }
     }
+#endif
 }

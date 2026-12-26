@@ -31,7 +31,8 @@ plain single-translation-unit C and only needs a pointer to a packed bank blob.
 | `wavetable.c.inl` | Fixed-point MIDI wavetable engine. Include this in one C translation unit. |
 | `gm_bank.h` | Packed bank format and validation helper. |
 | `mulaw.h` | Shared G.711 µ-law codec (used when built with `-DMIDI_SYNTH_MULAW`). |
-| `sine/` | Bank-free sine + LFSR-noise generator engine (selected with `-DMIDI_SYNTH_SINE`). |
+| `sine/` | Six built-in waveforms and synthesized percussion (`-DMIDI_SYNTH_SINE`). |
+| `midi_input.h` | Raw MIDI input, running status and optional MT-32 mapping for all engines. |
 | `wt_luts.h` | Baked lookup tables used by the fixed-point engine. |
 | `tools/dls_pack.c` | Host tool: converts a RIFF DLS bank into the packed runtime blob. |
 | `tools/gus_pack.c` | Host tool: converts a simple TiMidity/GUS patch set into the same packed runtime blob. |
@@ -69,7 +70,7 @@ all three, so the integrator code does not change between modes.
 |------|--------|--------|-----|-----------|----------|
 | **Wavetable 16-bit** (default) | *(none)* | `wavetable.c.inl` | int16 | full bank | best quality; flash is plentiful |
 | **Wavetable µ-law** | `-DMIDI_SYNTH_MULAW` | `wavetable.c.inl` | 8-bit µ-law | ~half the PCM | flash-tight; ~38 dB SNR |
-| **Sine generator** | `-DMIDI_SYNTH_SINE` | `sine/general-midi.c.inl` | none (no bank) | smallest | no bank at all; pure sines + noise |
+| **Sine generator** | `-DMIDI_SYNTH_SINE` | `sine/general-midi.c.inl` | none | 6 KiB waveform tables | 32 voices without a bank |
 
 `MIDI_SYNTH_SINE` takes precedence if set; `MIDI_SYNTH_MULAW` affects only the
 wavetable backend (the sine backend has no PCM). **Build the packer and the
@@ -91,6 +92,21 @@ Host validation can build all three in parallel as distinct binaries:
 For embedded integration, the single include point `examples/rp2040/general-midi.c.inl`
 dispatches on `MIDI_SYNTH_SINE` for you — see "Embedded Integration" below and
 [docs/usage.md](docs/usage.md).
+
+## MIDI input and MT-32 compatibility
+
+Send complete channel messages to `parse_midi()` or raw bytes to `midi_write_byte()`. The byte parser handles running status and ignores interleaved real-time bytes. Call `midi_reset()` on an MPU reset.
+
+Add `MIDI_SYNTH_MT32` to any engine to enable [MT-32 program and channel mapping](docs/usage.md#mt-32-compatibility). It is off by default. The RP2040 example and both host renderers pass SysEx to the parser.
+
+```powershell
+./build.ps1 -Target midi_selfcheck -Define MIDI_SYNTH_SINE,MIDI_SYNTH_MT32
+./build/midi_selfcheck.exe
+./build.ps1 -Target sine_render -Define MIDI_SYNTH_MT32
+./build.ps1 -Target wt_render -Define MIDI_SYNTH_MT32
+```
+
+The sine engine uses the [SND2LPT](https://github.com/xrip/SND2LPT) program waveforms and envelopes, voice stealing, hi-hat choke and channel controllers. It supports expression, sustain, live pan and RPN 0 pitch sensitivity up to 12 semitones. Use `midi_sample_stereo()` for single frames or `midi_render16(left, right)` for 16 stereo frames. For the optional Cortex-M0+ mixer, define `MIDI_SYNTH_M0` and link `sine/midi_kernel_m0.S`.
 
 ## Build Host Tools
 
@@ -138,9 +154,7 @@ Render a MIDI file through the fixed-point engine on the host:
 ./build/wt_render.exe song.mid build/song.wav build/gm_bank.bin
 ```
 
-The repository also ships a tiny bank-free generator synth in `sine/` (sine
-table + noise LFSR, GM envelopes, drum map). Render it to a 16-bit stereo WAV with
-no sound bank at all:
+Render a 16-bit stereo WAV with the bank-free generator in `sine/`.
 
 ```powershell
 ./build.ps1 -Target sine_render

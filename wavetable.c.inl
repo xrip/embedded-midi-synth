@@ -112,7 +112,6 @@ static inline int32_t wt_lerp_q15_i32(int32_t a, int32_t b, uint32_t frac_q16) {
 #define WT_BLOCK 8
 #endif
 #define WT_MIDI_CHANNELS 16
-#define WT_PITCH_BEND_RANGE_SEMITONES 2
 
 // ---- RAM wave cache: configuration ------------------------------------------
 // The two per-sample pcm[] reads hit XIP flash, the real cost at high polyphony.
@@ -140,6 +139,7 @@ typedef struct __attribute__((packed)) {
     uint8_t other;
 } midi_command_t;
 #endif
+#include "midi_input.h"
 
 enum { WT_ATTACK, WT_DECAY, WT_SUSTAIN, WT_RELEASE };
 
@@ -165,6 +165,7 @@ typedef struct {
     uint32_t step_q16;        // frames per output sample, Q16.16
     uint32_t base_step_q16;   // pre-pitch wave step (for re-pitch on bend)
     uint8_t  root;            // resolved root key
+    int8_t   region_pan;      // Keep the original region offset across program changes.
     int16_t  fine_cents;      // region fine tune
     int32_t  static_cents;    // note/fine/bend pitch offset (vibrato added on top)
 
@@ -370,6 +371,7 @@ static int16_t wt_ulaw_lut[256];
 #endif
 
 static void wt_engine_reset(void) {
+    midi_input_reset();
     memset(g_voices, 0, sizeof(g_voices));
     g_active_mask = 0;
     g_next_age = 0;
@@ -386,7 +388,7 @@ static void wt_engine_reset(void) {
         g_channels[i].rpn_msb = 127;
         g_channels[i].rpn_lsb = 127;
         g_channels[i].pitch_bend = 8192;
-        g_channels[i].bend_range_cents = WT_PITCH_BEND_RANGE_SEMITONES * 100;
+        g_channels[i].bend_range_cents = midi_default_bend() * 100;
     }
 }
 
@@ -544,6 +546,23 @@ static void wt_note_off(uint8_t channel, uint8_t note) {
     }
 }
 
+static void wt_set_sustain(uint8_t channel, int down) {
+    g_channels[channel].sustain = down;
+    if (down) return;
+    for (uint32_t mm = g_active_mask; mm; mm &= mm - 1) {
+        wt_voice_t *v = &g_voices[wt_ctz32(mm)];
+        if (v->channel == channel && v->sustained) wt_release_voice(v);
+    }
+}
+
+static void wt_update_pan(wt_voice_t *v) {
+    int pan = g_channels[v->channel].pan + v->region_pan;
+    if (pan < 0) pan = 0;
+    if (pan > 127) pan = 127;
+    v->pan_l_q15 = g_pan_l_q15[pan];
+    v->pan_r_q15 = g_pan_r_q15[pan];
+}
+
 static void wt_note_on(uint8_t channel, uint8_t note, uint8_t velocity) {
     wt_channel_t *ch = &g_channels[channel];
     uint32_t bank_number = ((uint32_t) ch->bank_msb << 8) | ch->bank_lsb;
@@ -623,12 +642,8 @@ static void wt_note_on(uint8_t channel, uint8_t note, uint8_t velocity) {
     wt_update_pitch(v);
     wt_update_amp(v);
 
-    // Channel pan (CC10) plus the region's DLS art1 pan offset (drum kits pan
-    // toms/cymbals across the stereo field this way).
-    int pan = (int) ch->pan + rg->pan;
-    if (pan < 0) pan = 0; else if (pan > 127) pan = 127;
-    v->pan_l_q15 = g_pan_l_q15[pan];
-    v->pan_r_q15 = g_pan_r_q15[pan];
+    v->region_pan = rg->pan;
+    wt_update_pan(v);
 
     v->sustain_q16 = rg->sustain_q16;
     v->attack_step_q16 = rg->attack_step_q16;
@@ -665,7 +680,20 @@ static void wt_channel_reamp(uint8_t channel) {
     }
 }
 
-static void WT_RAMFUNC(parse_midi)(const midi_command_t *m) {
+#ifdef MIDI_SYNTH_MT32
+static void midi_engine_bend_range(uint8_t semitones) {
+    for (unsigned ch = 0; ch < WT_MIDI_CHANNELS; ++ch) {
+        g_channels[ch].bend_range_cents = semitones * 100;
+        wt_channel_repitch(ch);
+    }
+}
+#endif
+
+static inline void midi_reset(void) {
+    wt_engine_reset();
+}
+
+static void WT_RAMFUNC(midi_engine_event)(const midi_command_t *m) {
     uint8_t channel = m->command & 0x0f;
     wt_channel_t *ch = &g_channels[channel];
     switch (m->command >> 4) {
@@ -684,8 +712,16 @@ static void WT_RAMFUNC(parse_midi)(const midi_command_t *m) {
                 case 0x01: ch->modulation = m->velocity & 0x7f; break;
                 case 0x20: ch->bank_lsb = m->velocity & 0x7f; break;
                 case 0x07: ch->volume = m->velocity & 0x7f; wt_channel_reamp(channel); break;
-                case 0x0a: ch->pan = m->velocity & 0x7f; break;
+                case 0x0a:
+                    ch->pan = m->velocity & 0x7f;
+                    for (uint32_t mm = g_active_mask; mm; mm &= mm - 1) {
+                        wt_voice_t *v = &g_voices[wt_ctz32(mm)];
+                        if (v->channel == channel) wt_update_pan(v);
+                    }
+                    break;
                 case 0x0b: ch->expression = m->velocity & 0x7f; wt_channel_reamp(channel); break;
+                case 0x62:
+                case 0x63: ch->rpn_msb = ch->rpn_lsb = 127; break;
                 case 0x65: ch->rpn_msb = m->velocity & 0x7f; break; // RPN MSB
                 case 0x64: ch->rpn_lsb = m->velocity & 0x7f; break; // RPN LSB
                 case 0x06: // data entry MSB -> whole semitones of bend range
@@ -709,17 +745,7 @@ static void WT_RAMFUNC(parse_midi)(const midi_command_t *m) {
                         ch->bend_range_cents -= 100; wt_channel_repitch(channel);
                     }
                     break;
-                case 0x40:
-                    if (m->velocity >= 64) {
-                        ch->sustain = 1;
-                    } else {
-                        ch->sustain = 0;
-                        for (uint32_t mm = g_active_mask; mm; mm &= mm - 1) {
-                            wt_voice_t *v = &g_voices[wt_ctz32(mm)];
-                            if (v->channel == channel && v->sustained) wt_release_voice(v);
-                        }
-                    }
-                    break;
+                case 0x40: wt_set_sustain(channel, m->velocity >= 64); break;
                 case 0x78:
                     for (uint32_t mm = g_active_mask; mm; mm &= mm - 1) {
                         wt_voice_t *v = &g_voices[wt_ctz32(mm)];
@@ -735,11 +761,12 @@ static void WT_RAMFUNC(parse_midi)(const midi_command_t *m) {
                     }
                     break;
                 case 0x79:
-                    ch->volume = 100; ch->expression = 127; ch->pan = 64;
-                    ch->bank_msb = 0; ch->bank_lsb = 0; ch->pitch_bend = 8192; ch->sustain = 0;
+                    wt_set_sustain(channel, 0);
+                    ch->expression = 127;
+                    ch->pitch_bend = 8192;
                     ch->modulation = 0;
                     ch->rpn_msb = 127; ch->rpn_lsb = 127;
-                    ch->bend_range_cents = WT_PITCH_BEND_RANGE_SEMITONES * 100;
+                    ch->bend_range_cents = midi_default_bend() * 100;
                     wt_channel_reamp(channel);
                     wt_channel_repitch(channel);
                     break;
